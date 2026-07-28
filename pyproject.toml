@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ifc-to-stp-compiler"
+version = "0.1.0"
+description = "Convert IFC geometry to STEP, STL, or multi-object 3MF."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "ifcopenshell>=0.8.0",
+    "cadquery-ocp>=7.8.1",
+    "numpy>=1.26",
+    "trimesh>=4.4",
+    "manifold3d>=3.0",
+    "fast-simplification>=0.1.7",
+    "shapely>=2.0",
+    "mapbox-earcut>=1.0",
+    "lxml>=5.0",
+]
+
+[project.scripts]
+ifc-convert = "ifc_converter.converter:main"
+
+[tool.setuptools.packages.find]
+include = ["ifc_converter*"]

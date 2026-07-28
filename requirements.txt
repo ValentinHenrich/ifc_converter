@@ -1,0 +1,18 @@
+# IFC parsing and geometry
+ifcopenshell>=0.8.0
+
+# OpenCASCADE Python bindings (imported as OCP)
+cadquery-ocp>=7.8.1
+
+# Mesh processing and numerical geometry
+numpy>=1.26
+trimesh>=4.4
+manifold3d>=3.0
+fast-simplification>=0.1.7
+
+# Planar polygon union and triangulation
+shapely>=2.0
+mapbox-earcut>=1.0
+
+# Multi-object 3MF export
+lxml>=5.0
