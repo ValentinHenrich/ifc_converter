@@ -3,7 +3,7 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ifc-to-stp-compiler"
+name = "ifc-converter"
 version = "0.1.0"
 description = "Convert IFC geometry to STEP, STL, or multi-object 3MF."
 readme = "README.md"
@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.scripts]
-ifc-convert = "ifc_converter.converter:main"
+ifc-converter = "ifc_conversion.converter:main"
 
 [tool.setuptools.packages.find]
-include = ["ifc_converter*"]
+include = ["ifc_conversion*"]

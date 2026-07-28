@@ -1,4 +1,4 @@
-"""Ermöglicht den Aufruf mit ``python -m ifc_converter``."""
+"""Ermöglicht den Aufruf mit ``python -m ifc_conversion``."""
 
 from .converter import main
 

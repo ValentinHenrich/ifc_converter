@@ -7,7 +7,7 @@ Konvertiert `.ifc`- und lesbare `.ifc.cac`-Dateien nach STEP, STL oder 3MF.
 Voraussetzung: 64-Bit Python 3.10 oder neuer.
 
 ```powershell
-cd C:\Pfad\zum\ifc_to_stp_compiler
+cd C:\Pfad\zum\ifc_converter
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -29,12 +29,12 @@ Vor der Verwendung die Umgebung aktivieren:
 .\.venv\Scripts\Activate.ps1
 ```
 
-Durch `python -m pip install -e .` wird der Konsolenbefehl `ifc-convert`
+Durch `python -m pip install -e .` wird der Konsolenbefehl `ifc-converter`
 installiert. Alternativ funktionieren weiterhin:
 
 ```powershell
-python -m ifc_converter --help
-python .\ifc_to_stp_compiler.py --help
+python -m ifc_conversion --help
+python .\ifc_converter.py --help
 ```
 
 ### Vereinfachtes STEP
@@ -42,7 +42,7 @@ python .\ifc_to_stp_compiler.py --help
 Empfohlen für große Modelle:
 
 ```powershell
-ifc-convert model.ifc model.step `
+ifc-converter model.ifc model.step `
   --mesh-step `
   --target-bed-size 350 `
   --min-wall-thickness 1.2 `
@@ -52,13 +52,13 @@ ifc-convert model.ifc model.step `
 ### Exaktes STEP
 
 ```powershell
-ifc-convert model.ifc model.step
+ifc-converter model.ifc model.step
 ```
 
 ### Vereinigtes STL für den 3D-Druck
 
 ```powershell
-ifc-convert model.ifc model.stl `
+ifc-converter model.ifc model.stl `
   --print-mode `
   --target-bed-size 350 `
   --min-wall-thickness 1.2 `
@@ -68,7 +68,7 @@ ifc-convert model.ifc model.stl `
 ### Mehrere einzeln bearbeitbare Objekte als 3MF
 
 ```powershell
-ifc-convert model.ifc model.3mf `
+ifc-converter model.ifc model.3mf `
   --print-mode `
   --separate-objects `
   --target-bed-size 350 `
@@ -78,7 +78,7 @@ ifc-convert model.ifc model.3mf `
 Alle Optionen:
 
 ```powershell
-ifc-convert --help
+ifc-converter --help
 ```
 
 ### Argumente
@@ -125,8 +125,8 @@ Remove-Item -LiteralPath .\.venv -Recurse -Force
 Das Projekt besteht aus:
 
 ```text
-ifc_converter/          Python-Paket
-ifc_to_stp_compiler.py  kompatibler direkter Einstiegspunkt
+ifc_conversion/         Python-Paket
+ifc_converter.py        direkter Einstiegspunkt
 pyproject.toml          Installation und Konsolenbefehl
 requirements.txt        Abhängigkeitsliste
 README.md               Kurzanleitung

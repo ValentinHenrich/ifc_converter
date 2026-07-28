@@ -1,4 +1,4 @@
-"""Werkzeuge zur Konvertierung von IFC-Geometrie."""
+"""Öffentliche API zur Konvertierung von IFC-Geometrie."""
 
 from .converter import (
     convert_ifc_to_faceted_step,
