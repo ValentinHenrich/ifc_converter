@@ -7,7 +7,7 @@ Konvertiert `.ifc`- und lesbare `.ifc.cac`-Dateien nach STEP, STL oder 3MF.
 Voraussetzung: 64-Bit Python 3.10 oder neuer.
 
 ```powershell
-cd C:\Pfad\zum\ifc_converter
+cd C:\Pfad\zum\ifc_to_stp_compiler
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -29,12 +29,12 @@ Vor der Verwendung die Umgebung aktivieren:
 .\.venv\Scripts\Activate.ps1
 ```
 
-Durch `python -m pip install -e .` wird der Konsolenbefehl `ifc-converter`
+Durch `python -m pip install -e .` wird der Konsolenbefehl `ifc-convert`
 installiert. Alternativ funktionieren weiterhin:
 
 ```powershell
-python -m ifc_conversion --help
-python .\ifc_converter.py --help
+python -m ifc_converter --help
+python .\ifc_to_stp_compiler.py --help
 ```
 
 ### Vereinfachtes STEP
@@ -42,7 +42,7 @@ python .\ifc_converter.py --help
 Empfohlen für große Modelle:
 
 ```powershell
-ifc-converter model.ifc model.step `
+ifc-convert model.ifc model.step `
   --mesh-step `
   --target-bed-size 350 `
   --min-wall-thickness 1.2 `
@@ -52,13 +52,13 @@ ifc-converter model.ifc model.step `
 ### Exaktes STEP
 
 ```powershell
-ifc-converter model.ifc model.step
+ifc-convert model.ifc model.step
 ```
 
 ### Vereinigtes STL für den 3D-Druck
 
 ```powershell
-ifc-converter model.ifc model.stl `
+ifc-convert model.ifc model.stl `
   --print-mode `
   --target-bed-size 350 `
   --min-wall-thickness 1.2 `
@@ -68,7 +68,7 @@ ifc-converter model.ifc model.stl `
 ### Mehrere einzeln bearbeitbare Objekte als 3MF
 
 ```powershell
-ifc-converter model.ifc model.3mf `
+ifc-convert model.ifc model.3mf `
   --print-mode `
   --separate-objects `
   --target-bed-size 350 `
@@ -78,7 +78,7 @@ ifc-converter model.ifc model.3mf `
 Alle Optionen:
 
 ```powershell
-ifc-converter --help
+ifc-convert --help
 ```
 
 ### Argumente
@@ -125,8 +125,8 @@ Remove-Item -LiteralPath .\.venv -Recurse -Force
 Das Projekt besteht aus:
 
 ```text
-ifc_conversion/         Python-Paket
-ifc_converter.py        direkter Einstiegspunkt
+ifc_converter/          Python-Paket
+ifc_to_stp_compiler.py  kompatibler direkter Einstiegspunkt
 pyproject.toml          Installation und Konsolenbefehl
 requirements.txt        Abhängigkeitsliste
 README.md               Kurzanleitung
@@ -135,3 +135,4 @@ README.md               Kurzanleitung
 Zum vollständigen Entfernen kann der gesamte Projektordner nach Sicherung
 benötigter IFC-, STEP-, STL- oder 3MF-Dateien gelöscht werden. Die generierten
 Modelldateien gehören nicht zum Programm.
+
