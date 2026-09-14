@@ -1,23 +1,51 @@
 # Python
 .venv/
+venv/
+env/
 __pycache__/
 *.py[cod]
 *.egg-info/
 build/
 dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
 
 # Editors
 .vscode/
 .idea/
 
 # Input models and generated CAD/print artifacts
+local_models/
 *.ifc
 *.ifc.cac
 *.step
 *.stp
 *.stl
 *.3mf
+*.obj
+*.ply
+*.brep
+
+# Slicer and converter output
+*.gcode
+*.gcode.*
+result.json
+bambu_check/
+output/
+outputs/
+*.log
+*.tmp
+~$*
 
 # OS files
 .DS_Store
 Thumbs.db
+Desktop.ini

@@ -6,6 +6,8 @@ cadquery-ocp>=7.8.1
 
 # Mesh processing and numerical geometry
 numpy>=1.26
+scipy>=1.12
+scikit-image>=0.22
 trimesh>=4.4
 manifold3d>=3.0
 fast-simplification>=0.1.7

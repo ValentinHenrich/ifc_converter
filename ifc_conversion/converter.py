@@ -6,6 +6,8 @@ import os
 import sys
 import tempfile
 import time
+import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .io_utils import (
@@ -21,6 +23,51 @@ from .ui import ProgressBar, setup_logging
 LOGGER = logging.getLogger("ifc_to_step")
 
 
+def _group_3mf_as_single_assembly(path: Path) -> None:
+    """Gruppiert alle 3MF-Meshes als Teile eines gemeinsamen Build-Objekts."""
+    model_name = "3D/3dmodel.model"
+    with zipfile.ZipFile(path, "r") as source:
+        files = {name: source.read(name) for name in source.namelist()}
+
+    root = ET.fromstring(files[model_name])
+    namespace = root.tag.split("}", 1)[0].lstrip("{")
+    ET.register_namespace("", namespace)
+    q = lambda name: f"{{{namespace}}}{name}"
+    resources = root.find(q("resources"))
+    build = root.find(q("build"))
+    if resources is None or build is None:
+        raise RuntimeError("3MF enthält keine Resources- oder Build-Struktur.")
+
+    mesh_objects = [
+        obj for obj in resources.findall(q("object"))
+        if obj.find(q("mesh")) is not None
+    ]
+    if not mesh_objects:
+        raise RuntimeError("3MF enthält keine Mesh-Objekte für das Assembly.")
+    next_id = max(int(obj.attrib["id"]) for obj in mesh_objects) + 1
+    assembly = ET.SubElement(
+        resources,
+        q("object"),
+        {"id": str(next_id), "type": "model", "name": "IFC_Assembly"},
+    )
+    components = ET.SubElement(assembly, q("components"))
+    for obj in mesh_objects:
+        ET.SubElement(
+            components, q("component"), {"objectid": obj.attrib["id"]}
+        )
+
+    for item in list(build):
+        build.remove(item)
+    ET.SubElement(build, q("item"), {"objectid": str(next_id)})
+    files[model_name] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as target:
+        for name, data in files.items():
+            target.writestr(name, data)
+    os.replace(temporary, path)
+
+
 def convert_ifc_to_stl(
     ifc_path: Path,
     stl_path: Path,
@@ -33,6 +80,9 @@ def convert_ifc_to_stl(
     target_bed_size: float,
     max_triangles: int,
     separate_objects: bool,
+    envelope: bool = False,
+    voxel_size: float = 0.4,
+    envelope_closing: float = 0.8,
 ) -> tuple[int, int, int]:
     """Schneller, triangulierter IFC-Export für 3D-Druck und Vorschau."""
     try:
@@ -44,7 +94,7 @@ def convert_ifc_to_stl(
         import lxml  # noqa: F401 - wird für den 3MF-Export benötigt
         import numpy as np
         import trimesh
-        from shapely.geometry import Polygon
+        from shapely.geometry import MultiPoint, Polygon
         from shapely.ops import unary_union
     except ImportError as exc:
         raise RuntimeError(
@@ -114,7 +164,7 @@ def convert_ifc_to_stl(
         )
         return result if result.is_watertight else None
 
-    def planar_mesh_as_filled_solid(mesh, thickness):
+    def planar_mesh_as_filled_solid(mesh, thickness, force_outer_hull=False):
         """Vereinigt planare Dreiecke in 2D und extrudiert die gefüllte Kontur."""
         points = np.asarray(mesh.vertices, dtype=np.float64)
         center = points.mean(axis=0)
@@ -122,9 +172,12 @@ def convert_ifc_to_stl(
         eigenvalues, eigenvectors = np.linalg.eigh(centered.T @ centered)
         if eigenvalues[1] <= 1.0e-15:
             return None
-        # Auch bereits verdickte Rahmen besitzen eine kleine, aber nicht exakt
-        # null große dritte Ausdehnung. Bis 2 % gilt das Produkt als Platte.
-        if eigenvalues[0] / eigenvalues[1] >= 0.02:
+        # Auch bereits verdickte oder schräg liegende Rahmen besitzen eine
+        # kleine, aber nicht exakt null große dritte Ausdehnung. Bei sehr
+        # langen Geländerbalken lag das Eigenwertverhältnis nach der
+        # Druckskalierung knapp oberhalb der früheren 2-%-Grenze, obwohl ihre
+        # Geometrie eindeutig plattenförmig war.
+        if eigenvalues[0] / eigenvalues[1] >= 0.10:
             return None
 
         normal = eigenvectors[:, 0]
@@ -144,7 +197,16 @@ def convert_ifc_to_stl(
         if not polygons:
             return None
 
-        footprint = unary_union(polygons)
+        # Bei einem bereits geschlossenen, aber volumenarmen IFC-Rahmen kann
+        # die Polygonvereinigung weiterhin nur dessen einzelne Stege liefern.
+        # Für den Druck-Fallback wird deshalb die gemeinsame konvexe
+        # Außenkontur verwendet. Der normale Rekonstruktionspfad behält die
+        # genauere Vereinigung der ursprünglichen Flächen bei.
+        footprint = (
+            MultiPoint(coordinates_2d).convex_hull
+            if force_outer_hull
+            else unary_union(polygons)
+        )
         polygon_parts = (
             [footprint]
             if footprint.geom_type == "Polygon"
@@ -241,6 +303,7 @@ def convert_ifc_to_stl(
     meshes = []
     processed = 0
     skipped = 0
+    skipped_ids = []
     triangle_count = 0
     strengthened = 0
     open_input_meshes = 0
@@ -254,6 +317,7 @@ def convert_ifc_to_stl(
             faces = np.asarray(shape.geometry.faces, dtype=np.int64).reshape(-1, 3)
             if len(vertices) == 0 or len(faces) == 0:
                 skipped += 1
+                skipped_ids.append(str(getattr(shape, "id", "?")))
             else:
                 # IfcOpenShell gibt Geometrie standardmäßig in SI-Metern aus;
                 # STL ist einheitenlos, wird von Slicern aber als mm interpretiert.
@@ -261,71 +325,38 @@ def convert_ifc_to_stl(
                 mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=True)
                 if min_size > 0 and max(mesh.extents) < min_size:
                     skipped += 1
+                    skipped_ids.append(str(getattr(shape, "id", "?")))
                 elif len(mesh.faces):
                     mesh_usable = True
                     standardized = (
-                        plate_as_oriented_box(mesh) if plate_ratio > 0 else None
+                        plate_as_oriented_box(mesh)
+                        if plate_ratio > 0 and not envelope
+                        else None
                     )
                     if standardized is not None:
                         mesh = standardized
                         standardized_plates += 1
                         strengthened += 1
-                    elif min_wall_thickness > 0:
-                        # Sowohl offene Flächen als auch bereits geschlossene
-                        # dünne Rahmen in ein gefülltes Polygonprisma überführen.
-                        filled_plate = planar_mesh_as_filled_solid(
-                            mesh, min_wall_thickness
-                        )
-                        if filled_plate is not None:
-                            mesh = filled_plate
-                            strengthened += 1
-                            LOGGER.debug(
-                                "Planare IFC-Fläche %s inklusive Innenkonturen "
-                                "als volles Polygonprisma extrudiert",
-                                getattr(shape, "id", "?"),
+                    elif min_wall_thickness > 0 and not envelope:
+                        # Bereits geschlossene IFC-Körper unverändert lassen.
+                        # Nur tatsächlich offene Flächen rekonstruieren.
+                        if not (
+                            mesh.is_watertight
+                            and mesh.is_winding_consistent
+                        ):
+                            filled_plate = planar_mesh_as_filled_solid(
+                                mesh, min_wall_thickness
                             )
+                            if filled_plate is not None:
+                                mesh = filled_plate
+                                strengthened += 1
+                                LOGGER.debug(
+                                    "Offene planare IFC-Fläche %s als "
+                                    "volles Polygonprisma extrudiert",
+                                    getattr(shape, "id", "?"),
+                                )
                         if mesh.is_watertight and mesh.is_winding_consistent:
-                            # Tatsächliche Dicke entlang der kleinsten
-                            # Hauptachse messen. Nur wenn sie zu klein ist,
-                            # Vorder- und Rückseite auf den garantierten
-                            # Zielabstand setzen. Die Kontur in der Plattenebene
-                            # bleibt dabei unverändert.
-                            points = np.asarray(mesh.vertices, dtype=np.float64)
-                            center = points.mean(axis=0)
-                            centered = points - center
-                            covariance = centered.T @ centered
-                            _, axes = np.linalg.eigh(covariance)
-                            local = centered @ axes
-                            local_min = local.min(axis=0)
-                            local_max = local.max(axis=0)
-                            extents = local_max - local_min
-                            thin_axis = int(np.argmin(extents))
-                            if extents[thin_axis] < min_wall_thickness:
-                                middle = (
-                                    local_min[thin_axis]
-                                    + local_max[thin_axis]
-                                ) / 2.0
-                                positive = local[:, thin_axis] >= middle
-                                local[positive, thin_axis] = (
-                                    middle + min_wall_thickness / 2.0
-                                )
-                                local[~positive, thin_axis] = (
-                                    middle - min_wall_thickness / 2.0
-                                )
-                                expanded = mesh.copy()
-                                expanded.vertices = center + local @ axes.T
-                                if (
-                                    expanded.is_watertight
-                                    and expanded.is_winding_consistent
-                                ):
-                                    mesh = expanded
-                                    strengthened += 1
-                                else:
-                                    LOGGER.warning(
-                                        "Dickenanpassung von IFC-Produkt %s "
-                                        "war ungültig; Original wird verwendet",
-                                        getattr(shape, "id", "?"),
-                                    )
+                            pass
                         else:
                             # Offene Flächen symmetrisch verdicken: Vorder- und
                             # Rückseite versetzen und jede freie Randkante mit
@@ -442,23 +473,37 @@ def convert_ifc_to_stl(
                                     open_input_meshes += 1
                                     mesh_usable = False
                     if mesh_usable:
-                        product = model.by_id(int(shape.id))
-                        product_name = (
-                            getattr(product, "Name", None)
-                            or getattr(shape, "guid", None)
-                            or f"IFC_{shape.id}"
-                        )
+                        try:
+                            product = model.by_id(int(shape.id))
+                            product_type = product.is_a()
+                            product_name = (
+                                getattr(product, "Name", None)
+                                or getattr(shape, "guid", None)
+                                or f"IFC_{shape.id}"
+                            )
+                        except Exception:
+                            # Fehlende Metadaten dürfen niemals dazu führen,
+                            # dass bereits erfolgreich erzeugte Geometrie fehlt.
+                            product_type = "IfcProduct"
+                            product_name = (
+                                getattr(shape, "guid", None)
+                                or f"IFC_{getattr(shape, 'id', 'unknown')}"
+                            )
                         mesh.metadata["name"] = (
-                            f"{product.is_a()}_{shape.id}_{product_name}"
+                            f"{product_type}_{getattr(shape, 'id', 'unknown')}_"
+                            f"{product_name}"
                         )
                         meshes.append(mesh)
                         triangle_count += len(mesh.faces)
                     else:
                         skipped += 1
+                        skipped_ids.append(str(getattr(shape, "id", "?")))
                 else:
                     skipped += 1
+                    skipped_ids.append(str(getattr(shape, "id", "?")))
         except Exception as exc:
             skipped += 1
+            skipped_ids.append(str(getattr(shape, "id", "?")))
             LOGGER.warning("Tesselliertes Produkt übersprungen: %s", exc)
 
         tessellation_progress.update(processed)
@@ -468,6 +513,16 @@ def convert_ifc_to_stl(
 
     if not meshes:
         raise RuntimeError("Keine exportierbare Dreiecksgeometrie gefunden.")
+
+    if skipped_ids:
+        shown_ids = ", ".join(skipped_ids[:50])
+        suffix = " ..." if len(skipped_ids) > 50 else ""
+        LOGGER.warning(
+            "%d IFC-Geometrien wurden übersprungen. IDs: %s%s",
+            len(skipped_ids),
+            shown_ids,
+            suffix,
+        )
 
     # Zuerst auf die endgültige Druckgröße skalieren. Würde erst der Slicer
     # verkleinern, würde auch die zuvor erzeugte Mindestwandstärke mitschrumpfen.
@@ -496,44 +551,262 @@ def convert_ifc_to_stl(
                 target_bed_size,
             )
 
-    # Nach der Skalierung die Zielstärke erneut in finalen Druckmillimetern
-    # erzwingen. Das erhält besonders senkrechte und diagonale dünne Bauteile.
-    post_scale_strengthened = 0
-    if min_wall_thickness > 0:
-        for mesh in meshes:
-            if not mesh.is_watertight:
-                continue
+    # Nach der finalen Skalierung dünne plattenartige Körper ausschließlich
+    # entlang ihrer kleinsten Hauptachse gleichmäßig skalieren. Topologie,
+    # Öffnungen und gerade Kanten bleiben dabei unverändert.
+    post_scale_rebuilt = 0
+    low_volume_plates_filled = 0
+    z_thickness_strengthened = 0
+    if min_wall_thickness > 0 and not envelope:
+        for mesh_index, mesh in enumerate(meshes):
             points = np.asarray(mesh.vertices, dtype=np.float64)
             center = points.mean(axis=0)
             centered = points - center
             _, axes = np.linalg.eigh(centered.T @ centered)
             local = centered @ axes
-            local_min = local.min(axis=0)
-            local_max = local.max(axis=0)
-            extents = local_max - local_min
-            thin_axis = int(np.argmin(extents))
-            if extents[thin_axis] >= min_wall_thickness:
+            extents = local.max(axis=0) - local.min(axis=0)
+            order = np.argsort(extents)
+            thin_axis = int(order[0])
+            current_thickness = float(extents[thin_axis])
+            second_extent = float(extents[int(order[1])])
+            if current_thickness >= min_wall_thickness:
                 continue
-            middle = (local_min[thin_axis] + local_max[thin_axis]) / 2.0
-            positive = local[:, thin_axis] >= middle
-            local[positive, thin_axis] = middle + min_wall_thickness / 2.0
-            local[~positive, thin_axis] = middle - min_wall_thickness / 2.0
-            mesh.vertices = center + local @ axes.T
-            post_scale_strengthened += 1
+            if (
+                current_thickness <= 1.0e-9
+                or second_extent <= 1.0e-9
+                or current_thickness / second_extent > 0.35
+            ):
+                continue
+
+            # Manche IFC-Platten sehen in der Vorschau wie eine volle Wand aus,
+            # bestehen volumetrisch aber fast nur aus einem Rahmen oder dünnen
+            # Segmenten. In diesem Fall die projizierte Außenkontur wirklich
+            # flächig füllen und als sauberes Prisma extrudieren.
+            long_extent = float(extents[int(order[2])])
+            expected_plate_volume = (
+                second_extent * long_extent * min_wall_thickness
+            )
+            fill_ratio = (
+                abs(float(mesh.volume)) / expected_plate_volume
+                if expected_plate_volume > 1.0e-9
+                else 1.0
+            )
+            if fill_ratio < 0.25:
+                filled = planar_mesh_as_filled_solid(
+                    mesh,
+                    min_wall_thickness,
+                    force_outer_hull=True,
+                )
+                if filled is not None:
+                    filled.metadata.update(mesh.metadata)
+                    meshes[mesh_index] = filled
+                    post_scale_rebuilt += 1
+                    low_volume_plates_filled += 1
+                    continue
+
+            local[:, thin_axis] *= min_wall_thickness / current_thickness
+            thickened = mesh.copy()
+            thickened.vertices = center + local @ axes.T
+            thickened.metadata.update(mesh.metadata)
+            if not thickened.is_watertight:
+                continue
+            meshes[mesh_index] = thickened
+            post_scale_rebuilt += 1
+
+        # Eine schräge Platte kann entlang ihrer Flächennormalen zwar die
+        # geforderte Wandstärke besitzen, in Druckrichtung Z aber weiterhin
+        # dünner als eine sicher slicebare Schichtfolge sein. Das trat bei den
+        # oberen Geländerplatten auf: 1,2 mm Normalendicke ergaben nur etwa
+        # 0,93 mm Z-Höhe. Solche Körper ausschließlich um ihre eigene Mitte in
+        # Z vergrößern. Ihre XY-Kontur und relative Position bleiben erhalten,
+        # zugleich wird die Überlappung mit angrenzenden Pfosten robuster.
+        for mesh_index, mesh in enumerate(meshes):
+            z_min = float(mesh.bounds[0, 2])
+            z_max = float(mesh.bounds[1, 2])
+            z_thickness = z_max - z_min
+            if z_thickness <= 1.0e-9 or z_thickness >= min_wall_thickness:
+                continue
+
+            z_center = (z_min + z_max) / 2.0
+            strengthened_z = mesh.copy()
+            strengthened_z.vertices[:, 2] = (
+                z_center
+                + (strengthened_z.vertices[:, 2] - z_center)
+                * (min_wall_thickness / z_thickness)
+            )
+            strengthened_z.metadata.update(mesh.metadata)
+            if not strengthened_z.is_watertight:
+                continue
+            meshes[mesh_index] = strengthened_z
+            z_thickness_strengthened += 1
+
         LOGGER.info(
-            "Nach Druckskalierung %d Teilnetze auf mindestens %.3f mm verstärkt",
-            post_scale_strengthened,
+            "Nach Skalierung %d dünne planare Bauteile entlang ihrer "
+            "Plattennormalen auf %.3f mm verstärkt; davon %d volumenarme "
+            "Rahmen als volle Platten rekonstruiert; %d Bauteile zusätzlich "
+            "in Druckrichtung Z verstärkt",
+            post_scale_rebuilt,
             min_wall_thickness,
+            low_volume_plates_filled,
+            z_thickness_strengthened,
         )
 
     LOGGER.info(
-        "Mindestwandstärke %.3f mm: %d geschlossene Teilnetze verstärkt, "
+        "Flächenstärke %.3f mm: %d offene Teilnetze rekonstruiert, "
         "%d offene Teilnetze nicht aufweitbar; %d Platten durch Standardprismen ersetzt",
         min_wall_thickness,
         strengthened,
         open_input_meshes,
         standardized_plates,
     )
+
+    # Manifold erwartet geschlossene Eingaben mit positiver Orientierung.
+    # Negative IFC-Volumen würden bei einer Union sonst wie leere oder
+    # subtraktive Körper wirken und im geslicten Ergebnis verschwinden.
+    inverted_fixed = 0
+    invalid_volume_ids = []
+    for mesh in meshes:
+        if not mesh.is_watertight:
+            invalid_volume_ids.append(str(mesh.metadata.get("name", "?")))
+            continue
+        signed_volume = float(mesh.volume)
+        if signed_volume < 0:
+            mesh.invert()
+            inverted_fixed += 1
+            signed_volume = -signed_volume
+        if signed_volume <= 1.0e-9:
+            invalid_volume_ids.append(str(mesh.metadata.get("name", "?")))
+    LOGGER.info(
+        "%d invertierte IFC-Volumen auf positive Orientierung korrigiert",
+        inverted_fixed,
+    )
+    if invalid_volume_ids:
+        LOGGER.warning(
+            "%d Teilnetze besitzen weiterhin kein positives geschlossenes "
+            "Volumen: %s%s",
+            len(invalid_volume_ids),
+            ", ".join(invalid_volume_ids[:20]),
+            " ..." if len(invalid_volume_ids) > 20 else "",
+        )
+
+    if envelope:
+        try:
+            from scipy import ndimage
+            from trimesh.voxel.ops import matrix_to_marching_cubes
+        except ImportError as exc:
+            raise RuntimeError(
+                "Der Hüllkörpermodus benötigt scipy und scikit-image. "
+                "Bitte ausführen: python -m pip install scipy scikit-image"
+            ) from exc
+
+        closing_steps = int(np.ceil(envelope_closing / voxel_size))
+        padding = closing_steps + 3
+        all_bounds = np.asarray([mesh.bounds for mesh in meshes])
+        lower = all_bounds[:, 0, :].min(axis=0)
+        upper = all_bounds[:, 1, :].max(axis=0)
+        origin = np.floor(lower / voxel_size) * voxel_size - padding * voxel_size
+        shape = (
+            np.ceil((upper - origin) / voxel_size).astype(np.int64)
+            + padding
+            + 1
+        )
+        voxel_count = int(np.prod(shape, dtype=np.int64))
+        max_voxel_count = 100_000_000
+        if voxel_count > max_voxel_count:
+            minimum_pitch = float(
+                voxel_size * (voxel_count / max_voxel_count) ** (1.0 / 3.0)
+            )
+            raise RuntimeError(
+                "Das Hüllkörperraster würde "
+                f"{voxel_count:,} Voxel belegen. Verwende --voxel-size "
+                f"{minimum_pitch:.2f} oder größer."
+            )
+
+        LOGGER.info(
+            "Erzeuge Hüllkörperraster %d x %d x %d mit %.3f mm Voxeln",
+            int(shape[0]),
+            int(shape[1]),
+            int(shape[2]),
+            voxel_size,
+        )
+        occupied = np.zeros(tuple(int(value) for value in shape), dtype=bool)
+        envelope_progress = ProgressBar("Hüllkörper-Voxelisierung", len(meshes))
+        voxelized_products = 0
+        for mesh_index, mesh in enumerate(meshes, start=1):
+            try:
+                voxel_grid = mesh.voxelized(voxel_size)
+                if mesh.is_watertight:
+                    voxel_grid = voxel_grid.fill()
+                points = np.asarray(voxel_grid.points, dtype=np.float64)
+                indices = np.rint((points - origin) / voxel_size).astype(np.int64)
+                valid = np.all((indices >= 0) & (indices < shape), axis=1)
+                indices = indices[valid]
+                if len(indices):
+                    occupied[indices[:, 0], indices[:, 1], indices[:, 2]] = True
+                    voxelized_products += 1
+            except Exception as exc:
+                LOGGER.warning(
+                    "IFC-Teil %s konnte nicht voxelisiert werden: %s",
+                    mesh.metadata.get("name", mesh_index),
+                    exc,
+                )
+            envelope_progress.update(mesh_index)
+        envelope_progress.finish()
+        if not np.any(occupied):
+            raise RuntimeError("Die Voxelisierung hat keine Hüllgeometrie erzeugt.")
+
+        structure = ndimage.generate_binary_structure(3, 1)
+        thickness_steps = max(
+            0,
+            int(
+                np.ceil(
+                    (min_wall_thickness - voxel_size)
+                    / (2.0 * voxel_size)
+                )
+            ),
+        )
+        if thickness_steps:
+            LOGGER.info(
+                "Verstärke die Hülle auf mindestens etwa %.3f mm",
+                min_wall_thickness,
+            )
+            occupied = ndimage.binary_dilation(
+                occupied,
+                structure=structure,
+                iterations=thickness_steps,
+            )
+        if closing_steps:
+            LOGGER.info(
+                "Schließe Spalten bis etwa %.3f mm (%d Rasterstufen)",
+                envelope_closing,
+                closing_steps,
+            )
+            occupied = ndimage.binary_closing(
+                occupied,
+                structure=structure,
+                iterations=closing_steps,
+            )
+        # Innenliegende, vom Außenraum getrennte Hohlräume sind für das
+        # vereinfachte Druckmodell nicht erforderlich und werden massiv gefüllt.
+        occupied = ndimage.binary_fill_holes(occupied)
+        LOGGER.info("Rekonstruiere wasserdichte Oberfläche aus dem Voxelraster")
+        envelope_mesh = matrix_to_marching_cubes(
+            occupied,
+            pitch=voxel_size,
+        )
+        envelope_mesh.apply_translation(origin)
+        envelope_mesh.process(validate=True)
+        if not envelope_mesh.is_watertight or len(envelope_mesh.faces) == 0:
+            raise RuntimeError(
+                "Aus dem Voxelraster konnte kein wasserdichter Hüllkörper erzeugt werden."
+            )
+        envelope_mesh.metadata["name"] = "IFC_Envelope"
+        meshes = [envelope_mesh]
+        LOGGER.info(
+            "Hüllkörper fertig: %d voxelisierte IFC-Produkte, %d Dreiecke",
+            voxelized_products,
+            len(envelope_mesh.faces),
+        )
 
     # Nur Teilnetze behalten, die direkt oder über eine Kette anderer Teilnetze
     # mit der untersten Bauebene verbunden sind. Die Bounding-Box-Toleranz
@@ -586,7 +859,7 @@ def convert_ifc_to_stl(
             floating_removed,
         )
 
-    if separate_objects:
+    if separate_objects or (envelope and stl_path.suffix.lower() == ".3mf"):
         # 3MF kann im Gegensatz zu STL mehrere benannte Objekte enthalten.
         object_bounds = np.asarray([mesh.bounds for mesh in meshes])
         global_min = object_bounds[:, 0, :].min(axis=0)
@@ -599,6 +872,8 @@ def convert_ifc_to_stl(
         scene = trimesh.Scene()
         object_triangles = 0
         for object_index, mesh in enumerate(meshes, start=1):
+            # Relative X/Y/Z-Positionen aller IFC-Produkte bewahren. Nur das
+            # gesamte Modell gemeinsam auf Z=0 und um X/Y zum Ursprung setzen.
             mesh.apply_translation(translation)
             name = str(mesh.metadata.get("name") or f"IFC_Object_{object_index}")
             scene.add_geometry(
@@ -616,6 +891,7 @@ def convert_ifc_to_stl(
             stl_path,
         )
         scene.export(stl_path, file_type="3mf")
+        _group_3mf_as_single_assembly(stl_path)
         LOGGER.info(
             "Mehrkörper-3MF fertig: %.1f MB, Dauer %.1f s",
             stl_path.stat().st_size / (1024 * 1024),
@@ -626,10 +902,11 @@ def convert_ifc_to_stl(
     LOGGER.info(
         "Vereinige %d Teilnetze mit der Manifold-Mesh-Engine ...", len(meshes)
     )
+    input_volume = sum(max(float(mesh.volume), 0.0) for mesh in meshes)
     boolean_started = time.monotonic()
     try:
         combined = trimesh.boolean.union(
-            meshes, engine="manifold", check_volume=False
+            meshes, engine="manifold", check_volume=True
         )
     except Exception as exc:
         raise RuntimeError(
@@ -638,11 +915,20 @@ def convert_ifc_to_stl(
         ) from exc
     if combined is None or len(combined.faces) == 0:
         raise RuntimeError("Die Manifold-Vereinigung lieferte kein Drucknetz.")
+    output_volume = abs(float(combined.volume))
     LOGGER.info(
-        "Manifold-Vereinigung abgeschlossen: %d Dreiecke (%.1f s)",
+        "Manifold-Vereinigung abgeschlossen: %d Dreiecke, Volumen "
+        "%.3f -> %.3f mm³ (%.1f s)",
         len(combined.faces),
+        input_volume,
+        output_volume,
         time.monotonic() - boolean_started,
     )
+    if input_volume > 0 and output_volume < input_volume * 0.01:
+        raise RuntimeError(
+            "Die Boolean-Vereinigung hat mehr als 99 % des Eingabevolumens "
+            "verloren. Der Export wurde abgebrochen."
+        )
     LOGGER.info(
         "Netzstatus direkt nach Boolean: wasserdicht=%s, Orientierung=%s",
         combined.is_watertight,
@@ -879,6 +1165,7 @@ def convert_ifc_to_faceted_step(
             plate_ratio,
             target_bed_size,
             max_triangles,
+            False,
             False,
         )
         solids, triangles = convert_stl_to_faceted_step(
@@ -1432,8 +1719,19 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--keep-floating",
+        dest="keep_floating",
         action="store_true",
-        help="Schwebende, nicht mit der Grundebene verbundene Teile beibehalten",
+        default=True,
+        help="Schwebende Teile beibehalten (Standard; aus Kompatibilitätsgründen)",
+    )
+    parser.add_argument(
+        "--remove-floating",
+        dest="keep_floating",
+        action="store_false",
+        help=(
+            "Nur Teilnetze behalten, die anhand ihrer Bounding-Box mit der "
+            "Grundgeometrie verbunden erscheinen"
+        ),
     )
     parser.add_argument(
         "--support-gap",
@@ -1479,11 +1777,11 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--max-triangles",
         type=int,
-        default=200_000,
+        default=0,
         metavar="N",
         help=(
             "Drucknetz manifold-erhaltend auf höchstens N Dreiecke reduzieren; "
-            "0 deaktiviert (Standard: 200000)"
+            "0 deaktiviert (Standard: 0 für maximale Geometrietreue)"
         ),
     )
     parser.add_argument(
@@ -1492,6 +1790,34 @@ def parse_arguments() -> argparse.Namespace:
         help=(
             "IFC-Produkte als einzeln bearbeitbare Objekte in einer 3MF-Datei "
             "exportieren; überspringt die globale Vereinigung"
+        ),
+    )
+    parser.add_argument(
+        "--envelope",
+        action="store_true",
+        help=(
+            "Erzeugt im Druckmodus einen gemeinsamen voxelbasierten Hüllkörper "
+            "anstelle der direkten IFC-Mesh-Vereinigung"
+        ),
+    )
+    parser.add_argument(
+        "--voxel-size",
+        type=float,
+        default=0.4,
+        metavar="MM",
+        help=(
+            "Rasterauflösung des Hüllkörpers; kleiner erhält mehr Details, "
+            "benötigt aber mehr Speicher (Standard: 0.4 mm)"
+        ),
+    )
+    parser.add_argument(
+        "--envelope-closing",
+        type=float,
+        default=0.8,
+        metavar="MM",
+        help=(
+            "Schließt Spalten im Hüllkörper bis ungefähr zu dieser Größe "
+            "(Standard: 0.8 mm, 0 deaktiviert)"
         ),
     )
     parser.add_argument(
@@ -1539,15 +1865,23 @@ def main() -> int:
     )
 
     allowed_suffixes = (
-        ({".3mf"} if args.separate_objects else {".stl"})
+        (
+            {".stl", ".3mf"}
+            if args.envelope
+            else ({".3mf"} if args.separate_objects else {".stl"})
+        )
         if args.print_mode
         else {".step", ".stp"}
     )
     if step_path.suffix.lower() not in allowed_suffixes:
         expected = (
-            ".3mf"
-            if args.print_mode and args.separate_objects
-            else (".stl" if args.print_mode else ".step oder .stp")
+            ".stl oder .3mf"
+            if args.print_mode and args.envelope
+            else (
+                ".3mf"
+                if args.print_mode and args.separate_objects
+                else (".stl" if args.print_mode else ".step oder .stp")
+            )
         )
         print(f"Fehler: Die Ausgabe muss auf {expected} enden.", file=sys.stderr)
         return 2
@@ -1580,6 +1914,25 @@ def main() -> int:
         return 2
     if args.max_triangles < 0:
         print("Fehler: --max-triangles darf nicht negativ sein.", file=sys.stderr)
+        return 2
+    if args.voxel_size <= 0:
+        print("Fehler: --voxel-size muss größer als 0 sein.", file=sys.stderr)
+        return 2
+    if args.envelope_closing < 0:
+        print("Fehler: --envelope-closing darf nicht negativ sein.", file=sys.stderr)
+        return 2
+    if args.envelope and not args.print_mode:
+        print(
+            "Fehler: --envelope kann nur mit --print-mode verwendet werden.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.envelope and args.separate_objects:
+        print(
+            "Fehler: --envelope erzeugt einen einzigen Hüllkörper und kann "
+            "nicht mit --separate-objects kombiniert werden.",
+            file=sys.stderr,
+        )
         return 2
     if args.separate_objects and not args.print_mode:
         print(
@@ -1620,6 +1973,9 @@ def main() -> int:
                 args.target_bed_size,
                 args.max_triangles,
                 args.separate_objects,
+                args.envelope,
+                args.voxel_size,
+                args.envelope_closing,
             )
             print(
                 f"Fertig: {exported} IFC-Produkte mit {triangles} Dreiecken "
